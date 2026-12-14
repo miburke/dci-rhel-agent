@@ -227,31 +227,68 @@ def read_text(path):
     raise ValueError("could not determine a usable text encoding for %s" % path)
 
 
-def split_tags(text):
-    """Split text into alternating non-tag/tag segments: text, tag, text,
-    tag, ..., text - the same shape re.split(r'(<[^>]*>)', text) produces.
+def split_markup(text):
+    """Split text into a list of (segment, kind) pairs covering the whole
+    string in order, with kind one of:
+      'text'    - ordinary text; redact normally.
+      'tag'     - a '<...>' element tag; only its attribute values should
+                  be redacted (see redact_tag()).
+      'comment' - a whole '<!--...-->' comment, delimiters included; its
+                  inner text is free-form and should be redacted normally.
+      'cdata'   - a whole '<![CDATA[...]]>' section, delimiters included;
+                  its inner text is literal and should be redacted normally.
+      'pi'      - a whole '<?...?>' processing instruction, delimiters
+                  included; its inner text should be redacted normally.
 
-    A regex match attempt that reads to the next '>' (or to the end of the
-    string, on failure) restarts at every '<' it couldn't close, so a run of
-    unmatched '<' characters makes re.split's repeated suffix scans
-    quadratic in the length of that run.  This does the same single-pass,
-    leftmost '<' to following '>' scan re.split relies on, but without ever
-    re-scanning a suffix it has already looked at, so it stays linear.
+    A plain "read to the next '>'" split (what re.split(r'(<[^>]*>)', text)
+    and an earlier version of this function both did) treats comments,
+    CDATA sections and processing instructions the same as ordinary tags:
+    an opaque span to leave untouched.  That exempts whatever text sits
+    inside one of them from redaction entirely - e.g. a credential in a
+    <!-- build comment --> or logged command output inside a CDATA section,
+    both realistic in artifacts this module handles - and, because '>' can
+    legally appear inside a comment/CDATA/PI before its real terminator, it
+    can also mis-split them.  This looks for each construct's own
+    terminator ('-->', ']]>', '?>') instead of a bare '>'.
     """
     segments = []
     pos = 0
-    while True:
+    length = len(text)
+    while pos < length:
         start = text.find('<', pos)
         if start == -1:
-            segments.append(text[pos:])
-            return segments
-        end = text.find('>', start + 1)
+            segments.append((text[pos:], 'text'))
+            break
+
+        if text.startswith('<!--', start):
+            end = text.find('-->', start + 4)
+            kind, width = 'comment', 3
+        elif text.startswith('<![CDATA[', start):
+            end = text.find(']]>', start + 9)
+            kind, width = 'cdata', 3
+        elif text.startswith('<?', start):
+            end = text.find('?>', start + 2)
+            kind, width = 'pi', 2
+        else:
+            end = text.find('>', start + 1)
+            kind, width = 'tag', 1
+
         if end == -1:
-            segments.append(text[pos:])
-            return segments
-        segments.append(text[pos:start])
-        segments.append(text[start:end + 1])
-        pos = end + 1
+            # No terminator anywhere in the rest of the text: give up on
+            # parsing any more markup and treat everything from here (pos,
+            # not start) to the end as one block of plain text, so a
+            # credential that straddles this '<' - e.g. a value containing
+            # a literal, unescaped '<' - is still matched as a whole
+            # instead of being cut in two right at this cutoff point.
+            segments.append((text[pos:], 'text'))
+            break
+
+        if start > pos:
+            segments.append((text[pos:start], 'text'))
+        end += width
+        segments.append((text[start:end], kind))
+        pos = end
+    return segments
 
 
 ATTR_VALUE_RE = re.compile(r'''=(\s*)("[^"]*"|'[^']*')''')
@@ -275,6 +312,30 @@ def redact_tag(tag, compiled):
     return ATTR_VALUE_RE.sub(repl, tag)
 
 
+def redact_wrapped(segment, prefix, suffix, compiled):
+    """Redact credentials from the inner text of a prefix/suffix-delimited
+    construct (comment, CDATA section, or processing instruction), leaving
+    the delimiters themselves untouched."""
+    inner = segment[len(prefix):-len(suffix)]
+    for regexp, replacement in compiled:
+        inner = regexp.sub(replacement, inner)
+    return prefix + inner + suffix
+
+
+def redact_segment(segment, kind, compiled):
+    if kind == 'tag':
+        return redact_tag(segment, compiled)
+    if kind == 'comment':
+        return redact_wrapped(segment, '<!--', '-->', compiled)
+    if kind == 'cdata':
+        return redact_wrapped(segment, '<![CDATA[', ']]>', compiled)
+    if kind == 'pi':
+        return redact_wrapped(segment, '<?', '?>', compiled)
+    for regexp, replacement in compiled:
+        segment = regexp.sub(replacement, segment)
+    return segment
+
+
 def redact_as_text(module, path, compiled):
     try:
         original, encoding = read_text(path)
@@ -284,21 +345,15 @@ def redact_as_text(module, path, compiled):
         # rather than silently redact (and therefore upload) raw bytes that
         # were never decoded, and so never matched, in the first place.
         module.fail_json(msg="%s: %s" % (path, err))
-    # Redact the text between tags normally, so a greedy fallback pattern
-    # (e.g. the "\S+" unquoted-value branch of credential_arg_regexp) cannot
-    # eat into real markup, such as a following closing tag.  Tag segments
-    # themselves still get their attribute values redacted (see
-    # redact_tag()) - skipping them entirely would let a credential sitting
-    # in an opening tag's attribute reach the upload unredacted.
-    segments = split_tags(original)
-    for index, segment in enumerate(segments):
-        if index % 2 == 1:
-            segments[index] = redact_tag(segment, compiled)
-            continue
-        for regexp, replacement in compiled:
-            segment = regexp.sub(replacement, segment)
-        segments[index] = segment
-    redacted = ''.join(segments)
+    # Redact ordinary text normally, so a greedy fallback pattern (e.g. the
+    # "\S+" unquoted-value branch of credential_arg_regexp) cannot eat into
+    # real markup, such as a following closing tag.  Tags, comments, CDATA
+    # sections, and processing instructions each get their own handling
+    # (see redact_segment()) rather than being skipped outright - skipping
+    # them would let a credential sitting in any of them reach the upload
+    # unredacted.
+    redacted = ''.join(redact_segment(segment, kind, compiled)
+                        for segment, kind in split_markup(original))
     if redacted == original or module.check_mode:
         return redacted != original
     handle, temp_path = tempfile.mkstemp(dir=os.path.dirname(path))

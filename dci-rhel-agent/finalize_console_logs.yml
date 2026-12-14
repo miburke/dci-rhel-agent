@@ -28,17 +28,36 @@
       loop: "{{ job_console_logs.files | default([]) }}"
       loop_control:
         label: "{{ item.path }}"
+      register: console_fetch_results
 
-    # Only reached if every fetch above succeeded: a failed fetch fails this
-    # task, which skips straight to the rescue block below instead of
-    # reaching this cleanup, so the job's console logs are retained on the
-    # jumpbox whenever a fetch didn't actually complete.
+    # ignore_unreachable (above) makes an unreachable jumpbox a soft skip
+    # instead of a failure, for both the find and each fetch item.  A find
+    # that goes unreachable leaves job_console_logs with no "files" key, so
+    # the fetch loop below falls back to an empty list and trivially
+    # "succeeds" with nothing to do; an unreachable fetch item is likewise
+    # skipped rather than failed.  Either way the task after it wouldn't
+    # fail and jump to rescue, so cleanup has to check for this itself -
+    # otherwise, if the jumpbox becomes reachable again by the time this
+    # task runs, it would delete console logs that were never fetched.
+    - name: Check whether discovery and every fetch actually reached the jumpbox
+      set_fact:
+        console_logs_unreachable: >-
+          {{ (job_console_logs.unreachable | default(false))
+             or (console_fetch_results.results | default([])
+                 | selectattr('unreachable', 'defined') | selectattr('unreachable')
+                 | list | length > 0) }}
+
+    # Only reached if discovery and every fetch above succeeded: a failed
+    # fetch fails this task, which skips straight to the rescue block below
+    # instead of reaching this cleanup, so the job's console logs are
+    # retained on the jumpbox whenever a fetch didn't actually complete.
     - name: "Remove this job's console logs from the jumpbox now that they're fetched"
       file:
         path: "/var/consoles/{{ hostvars.localhost.job_id }}"
         state: absent
       become: yes
       delegate_to: jumpbox
+      when: not console_logs_unreachable
 
   rescue:
     - name: 'Console log finalization failed'
