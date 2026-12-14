@@ -2,13 +2,37 @@
 - name: 'Finalize console log collection'
   ignore_unreachable: true
   block:
-    - name: 'Stop conserver to release the SOL sessions'
-      service:
-        name: conserver
-        state: stopped
-      become: yes
-      delegate_to: jumpbox
-      failed_when: false
+    - name: 'Stop conserver on the jumpbox'
+      block:
+        - name: 'Stop conserver to release the SOL sessions'
+          service:
+            name: conserver
+            state: stopped
+          become: yes
+          delegate_to: jumpbox
+          register: conserver_stop_result
+      rescue:
+        # Absorbed here (rather than this block's own rescue) so discovery
+        # and fetching below still happen on a best-effort basis even
+        # though conserver didn't stop cleanly.
+        - name: 'Conserver stop failed'
+          debug:
+            msg: 'Warning: could not stop conserver on the jumpbox, continuing with best-effort log collection'
+
+    # ignore_unreachable (above) also covers this stop task, so an
+    # unreachable jumpbox here is a soft skip rather than a failure and
+    # never reaches the rescue above - check for it explicitly too.
+    - name: Check whether conserver was actually stopped
+      set_fact:
+        conserver_stopped: >-
+          {{ conserver_stop_result is defined
+             and not (conserver_stop_result.unreachable | default(false))
+             and not (conserver_stop_result.failed | default(false)) }}
+
+    - name: 'Conserver may still be running and writing to the console logs'
+      debug:
+        msg: 'Warning: conserver was not confirmed stopped on the jumpbox; the console log directory will be retained for later cleanup'
+      when: not conserver_stopped
 
     - name: 'Find the console logs for this job'
       find:
@@ -57,7 +81,16 @@
         state: absent
       become: yes
       delegate_to: jumpbox
-      when: not console_logs_unreachable
+      when:
+        - conserver_stopped
+        - not console_logs_unreachable
+        # A reachable jumpbox can still only partially examine the
+        # directory (e.g. a permission or SELinux denial on one file), in
+        # which case find() reports it under skipped_paths instead of
+        # failing or going unreachable.  Those files were never listed, so
+        # the fetch loop above never attempted them; treat any skipped path
+        # the same as an unreachable one and retain the directory.
+        - (job_console_logs.skipped_paths | default({})) | length == 0
 
   rescue:
     - name: 'Console log finalization failed'

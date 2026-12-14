@@ -13,6 +13,18 @@ libvirt_images_dir: /var/lib/libvirt/images
 # the "\S+" fallback only matches the first word of the (multi-word)
 # redacted_placeholder, and substituting the full marker back in for just
 # that word appends another copy of the rest of the marker on every pass.
-credential_arg_regexp: '((?:^|[ \t])(?:-P|--pass(?:word|wd))[ \t=]*)((?!{{ redacted_placeholder | regex_escape }})(?:"(?:[^"\\]|\\.)*"|\x27[^\x27]*\x27|\S+))'
+# The lookahead sits right after the flag, before "[ \t=]*" consumes the
+# separator, and carries its own "[ \t=]*" so it checks for the marker
+# after any amount/form of separator (space(s) or "="): putting it after
+# the separator instead would let the engine backtrack that greedy
+# "[ \t=]*" down to zero chars to dodge the check, matching the separator
+# itself (e.g. the "=") as part of the "value" and reintroducing the
+# duplicate-marker bug for that form.
+# The unquoted fallback consumes "\X" (any backslash-escaped character,
+# including an escaped space) as part of the value instead of stopping at
+# it, so an unquoted password containing a shell-escaped space (e.g.
+# "-P my\ pass") is captured and redacted as a whole instead of leaving
+# everything after the first escaped space exposed.
+credential_arg_regexp: '((?:^|[ \t])(?:-P|--pass(?:word|wd))(?![ \t=]*{{ redacted_placeholder | regex_escape }})[ \t=]*)((?:"(?:[^"\\]|\\.)*"|\x27[^\x27]*\x27|(?:\\.|\S)+))'
 redacted_placeholder: '<redacted for security>'
 redacted_xml_placeholder: '[redacted for security]'

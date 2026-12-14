@@ -71,6 +71,12 @@
                  + _sol_commands | map('regex_findall', _sol_userpass_re) | flatten )
                | map('regex_replace', '^["\x27]+', '')
                | map('regex_replace', '["\x27]+$', '')
+               # Decode a shell-escaped space ("\ ") in an unquoted value back
+               # into a literal space, so this matches the real password
+               # wherever else it appears (e.g. bare, in console output)
+               # rather than keeping the backslash that only exists to
+               # protect the space from the shell.
+               | map('regex_replace', '\\(\s)', '\1')
                | list
                + ( _settings | regex_findall(_power_dq_re) | map('from_yaml') | list )
                + ( _settings | regex_findall(_power_sq_re) | map('from_yaml') | list )
@@ -88,8 +94,11 @@
         # backslash escape) as part of the value instead of stopping at it,
         # so an escaped quote inside a quoted password doesn't truncate the
         # match and leave the rest of the password outside it, unredacted.
-        _sol_password_re: '(?:^|\s)(?:-P|--pass(?:word|wd))[ \t=]*("(?:[^"\\]|\\.)*"|\x27[^\x27]*\x27|\S+)'
-        _sol_userpass_re: '(?:^|\s)(?:-u|--user[ =])[ \t]*[^\s:]*:("(?:[^"\\]|\\.)*"|\x27[^\x27]*\x27|\S+)'
+        # The unquoted alternative likewise consumes "\X" (including an
+        # escaped space) instead of stopping at it, so an unquoted password
+        # containing a shell-escaped space is captured whole.
+        _sol_password_re: '(?:^|\s)(?:-P|--pass(?:word|wd))[ \t=]*("(?:[^"\\]|\\.)*"|\x27[^\x27]*\x27|(?:\\.|\S)+)'
+        _sol_userpass_re: '(?:^|\s)(?:-u|--user[ =])[ \t]*[^\s:]*:("(?:[^"\\]|\\.)*"|\x27[^\x27]*\x27|(?:\\.|\S)+)'
         _power_key_re: '(?m)^[ \t]*power_(?:password|pass)[ \t]*:[ \t]*'
         # Capture the quoted scalar whole (quotes included) so it can be
         # decoded with from_yaml, which correctly resolves YAML's escaping

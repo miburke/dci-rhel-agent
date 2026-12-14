@@ -354,6 +354,23 @@ def redact_as_text(module, path, compiled):
     # unredacted.
     redacted = ''.join(redact_segment(segment, kind, compiled)
                         for segment, kind in split_markup(original))
+    # Last check before this is reported on or written out: confirm none of
+    # the patterns still match.  markers_of() + still_matches() is the same
+    # marker-aware check the tree-based path already uses, so the
+    # replacement text itself (which can incidentally satisfy a generic
+    # pattern, e.g. "\S+" latching onto part of it) doesn't trip this.  This
+    # also has to run even when redacted == original: a context-sensitive
+    # pattern (e.g. one with a lookbehind) can fail to match within a
+    # segment taken out of its surrounding context, yet still match once
+    # everything is joined back together, so "nothing changed" doesn't by
+    # itself mean nothing matches.  A real residual match means this
+    # function's best-effort segmenting missed something, so refuse to
+    # write the file (or report a clean no-op) and fail the task instead -
+    # in check mode or not, the same way an unsafe element/attribute name
+    # refuses the tree-based path above.
+    if still_matches(redacted, compiled, markers_of(compiled)):
+        module.fail_json(msg="%s still matches a credential pattern after "
+                              "plain-text redaction; refusing to write it" % path)
     if redacted == original or module.check_mode:
         return redacted != original
     handle, temp_path = tempfile.mkstemp(dir=os.path.dirname(path))

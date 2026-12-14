@@ -11,10 +11,21 @@
   when: "'sut' not in group_names"
   block:
     - name: 'Create temp dir for error logs if necessary'
-      include_tasks: create_temp_dir.yml
+      block:
+        - include_tasks: create_temp_dir.yml
       when:
         - hostvars.localhost.job_logs is not defined or hostvars.localhost.job_artifacts is not defined
         - not hostvars.localhost.logs_collected | default(false) | bool
+      rescue:
+        # create_temp_dir.yml creates job_logs before job_artifacts, so a
+        # failure here (e.g. job_artifacts' directory couldn't be created)
+        # can still leave job_logs usable.  Absorb it here instead of
+        # falling through to this block's own rescue, which would skip
+        # "Upload error logs" entirely; logs.yml already tolerates a
+        # missing job_artifacts and uploads whatever is available.
+        - name: 'Temp dir creation failed partway, continuing with what is available'
+          debug:
+            msg: 'Warning: could not fully create temp directories for logs, continuing'
 
     - name: 'Upload error logs to DCI Control Server'
       include_tasks: logs.yml
